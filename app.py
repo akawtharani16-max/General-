@@ -21,6 +21,9 @@ TIMEFRAMES = {
     "30m": "30min",
 }
 
+HEARTBEAT_INTERVAL = 3600  # كل ساعة (بالثواني)
+last_heartbeat_time = 0.0
+
 last_sent_signal = {tf: None for tf in TIMEFRAMES}
 radar_cache = {}
 cache_lock = threading.Lock()
@@ -70,9 +73,22 @@ def fetch_series(interval_str, outputsize=60):
     return list(reversed(data["values"]))
 
 
-def send_telegram_alert(tf_label, signal, entry, sl, tp1, tp2, tp3):
+def send_telegram_message(text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+        "parse_mode": "Markdown",
+    }
+    try:
+        requests.post(url, json=payload, timeout=10)
+    except Exception as e:
+        print("Telegram send error:", e)
+
+
+def send_telegram_alert(tf_label, signal, entry, sl, tp1, tp2, tp3):
     arrow = "🟢 شراء BUY" if signal == "BUY" else "🔴 بيع SELL"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     text = (
@@ -87,16 +103,18 @@ def send_telegram_alert(tf_label, signal, entry, sl, tp1, tp2, tp3):
         f"✅ *الهدف 3 (TP3):* `{tp3:.2f}`\n"
         f"🕒 *الوقت:* `{now_str}`"
     )
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": text,
-        "parse_mode": "Markdown",
-    }
-    try:
-        requests.post(url, json=payload, timeout=10)
-    except Exception as e:
-        print("Telegram send error:", e)
+    send_telegram_message(text)
+
+
+def send_heartbeat_alert(summary_line=""):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    text = (
+        f"✅ *تأكيد تشغيل رادار الذهب (XAUUSD)*\n"
+        f"البوت شغال بالخلفية ويراقب الفريمات: `3m, 5m, 15m, 30m`\n"
+        f"{summary_line}\n"
+        f"🕒 *الوقت:* `{now_str}`"
+    ).strip()
+    send_telegram_message(text)
 
 
 def analyze_timeframe(tf_label):
@@ -130,109 +148,4 @@ def analyze_timeframe(tf_label):
 
     ema9_curr = ema9_list[-1] if ema9_list else None
     ema9_prev = ema9_list[-2] if len(ema9_list) >= 2 else None
-    ema21_curr = ema21_list[-1] if ema21_list else None
-    ema21_prev = ema21_list[-2] if len(ema21_list) >= 2 else None
-
-    signal = "WAIT"
-    if (
-        ema9_prev is not None
-        and ema21_prev is not None
-        and ema9_curr is not None
-        and ema21_curr is not None
-    ):
-        if ema9_prev <= ema21_prev and ema9_curr > ema21_curr:
-            signal = "BUY"
-        elif ema9_prev >= ema21_prev and ema9_curr < ema21_curr:
-            signal = "SELL"
-
-    sl_dist = (atr_val * 1.5) if atr_val else 5.0
-    entry = current_price
-
-    if signal == "SELL":
-        sl = entry + sl_dist
-        tp1 = entry - sl_dist
-        tp2 = entry - (sl_dist * 2)
-        tp3 = entry - (sl_dist * 3)
-    else:
-        sl = entry - sl_dist
-        tp1 = entry + sl_dist
-        tp2 = entry + (sl_dist * 2)
-        tp3 = entry + (sl_dist * 3)
-
-    if signal in ("BUY", "SELL"):
-        signal_signature = f"{signal}_{round(entry, 1)}"
-        if last_sent_signal.get(tf_label) != signal_signature:
-            last_sent_signal[tf_label] = signal_signature
-            send_telegram_alert(tf_label, signal, entry, sl, tp1, tp2, tp3)
-
-    return {
-        "symbol": "XAUUSD",
-        "timeframe": tf_label,
-        "price": round(current_price, 2),
-        "signal": signal,
-        "ema9": round(ema9_curr, 2) if ema9_curr else None,
-        "ema21": round(ema21_curr, 2) if ema21_curr else None,
-        "atr": round(atr_val, 2) if atr_val else None,
-        "entry": round(entry, 2),
-        "sl": round(sl, 2),
-        "tp1": round(tp1, 2),
-        "tp2": round(tp2, 2),
-        "tp3": round(tp3, 2),
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
-    }
-
-
-def background_monitor():
-    priority_tfs = ["30m", "15m", "5m", "3m"]
-    while True:
-        for tf in priority_tfs:
-            try:
-                res = analyze_timeframe(tf)
-                with cache_lock:
-                    radar_cache[tf] = res
-            except Exception as e:
-                print(f"Background check error ({tf}):", e)
-            time.sleep(15)
-        time.sleep(60)
-
-
-monitor_thread = threading.Thread(target=background_monitor, daemon=True)
-monitor_thread.start()
-
-
-@app.route("/api/radar")
-def api_radar():
-    raw_tf = request.args.get("tf", "30m").strip()
-    tf_map_input = {
-        "1m": "3m",
-        "3m": "3m",
-        "3min": "3m",
-        "5m": "5m",
-        "5min": "5m",
-        "15m": "15m",
-        "15min": "15m",
-        "30m": "30m",
-        "30min": "30m",
-    }
-    tf_label = tf_map_input.get(raw_tf, "30m")
-
-    with cache_lock:
-        cached = radar_cache.get(tf_label)
-
-    if cached and cached.get("price") is not None:
-        return jsonify(cached)
-
-    fresh = analyze_timeframe(tf_label)
-    with cache_lock:
-        radar_cache[tf_label] = fresh
-    return jsonify(fresh)
-
-
-@app.route("/")
-def health():
-    return jsonify({"status": "ok", "service": "gold-radar-backend"})
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    ema
