@@ -10,8 +10,10 @@ from flask_cors import CORS
 
 BEIRUT_TZ = ZoneInfo("Asia/Beirut")
 
+
 def now_beirut() -> datetime:
     return datetime.now(BEIRUT_TZ)
+
 
 app = Flask(__name__)
 CORS(app)
@@ -29,20 +31,25 @@ INTERVAL_MAP = {
 }
 
 HEARTBEAT_INTERVAL = 3600  # كل ساعة بالثواني
-CACHE_TTL = 12  # ثواني الكاش للواجهة
+CACHE_TTL = 12
 
 radar_cache = {}
 cache_lock = threading.Lock()
 last_signals = {tf: "WAIT" for tf in ALLOWED_TIMEFRAMES}
 last_heartbeat_ts = 0.0
+last_telegram_status = "not_attempted_yet"
 monitor_started = False
 monitor_lock = threading.Lock()
 
 
-def send_telegram_message(text: str) -> bool:
+def send_telegram_message(text: str) -> tuple[bool, str]:
+    global last_telegram_status
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing.")
-        return False
+        msg = "Telegram credentials missing (check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)"
+        last_telegram_status = msg
+        print(msg)
+        return False, msg
+
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
         resp = requests.post(
@@ -54,13 +61,18 @@ def send_telegram_message(text: str) -> bool:
             },
             timeout=15,
         )
-        if resp.status_code != 200:
-            print(f"Telegram send error: {resp.status_code} - {resp.text}")
-            return False
-        return True
+        if resp.status_code == 200:
+            last_telegram_status = "ok"
+            return True, "ok"
+        err = f"Telegram HTTP {resp.status_code}: {resp.text}"
+        last_telegram_status = err
+        print(err)
+        return False, err
     except Exception as exc:
-        print(f"Telegram exception: {exc}")
-        return False
+        err = f"Telegram exception: {exc}"
+        last_telegram_status = err
+        print(err)
+        return False, err
 
 
 def calc_ema(values: list[float], period: int) -> list[float]:
@@ -165,18 +177,12 @@ def analyze_timeframe(tf: str) -> dict:
     if current_price is not None and atr_val is not None and atr_val > 0:
         risk = atr_val * 1.5
         entry = round(current_price, 2)
-        if signal == "BUY":
-            sl = round(current_price - risk, 2)
-            tp1 = round(current_price + risk * 1.0, 2)
-            tp2 = round(current_price + risk * 2.0, 2)
-            tp3 = round(current_price + risk * 3.0, 2)
-        elif signal == "SELL":
+        if signal == "SELL":
             sl = round(current_price + risk, 2)
             tp1 = round(current_price - risk * 1.0, 2)
             tp2 = round(current_price - risk * 2.0, 2)
             tp3 = round(current_price - risk * 3.0, 2)
         else:
-            # عرض مستويات استرشادية مبنية على ATR حتى يبقوا واضحين في الواجهة
             sl = round(current_price - risk, 2)
             tp1 = round(current_price + risk * 1.0, 2)
             tp2 = round(current_price + risk * 2.0, 2)
@@ -195,6 +201,7 @@ def analyze_timeframe(tf: str) -> dict:
         "tp2": tp2,
         "tp3": tp3,
         "updated_at": now_str,
+        "telegram_status": last_telegram_status,
     }
 
 
@@ -211,6 +218,22 @@ def get_cached_radar(tf: str) -> dict:
     with cache_lock:
         radar_cache[tf] = {"ts": now_ts, "data": fresh}
     return fresh
+
+
+def build_hourly_status_message() -> str:
+    ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M")
+    try:
+        sample = get_cached_radar("30m")
+        price_str = str(sample.get("price"))
+    except Exception:
+        price_str = "غير متاح مؤقتاً"
+
+    return (
+        f"<b>رادار الذهب XAU/USD — التقرير الساعي</b>\n"
+        f"الحالة: المنصة شغالة وجاهزة\n"
+        f"السعر الحالي (30m): <code>{price_str}</code>\n"
+        f"الوقت (بيروت): <code>{ts_beirut}</code>"
+    )
 
 
 def background_monitor():
@@ -239,15 +262,9 @@ def background_monitor():
 
             now_ts = time.time()
             if (now_ts - last_heartbeat_ts) >= HEARTBEAT_INTERVAL:
-                ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M")
-                sample = get_cached_radar("30m")
-                hb_msg = (
-                    f"<b>رادار الذهب XAU/USD — تأكيد التشغيل</b>\n"
-                    f"الحالة: النظام يعمل بنجاح\n"
-                    f"السعر المرجعي (30m): <code>{sample.get('price')}</code>\n"
-                    f"الوقت (بيروت): <code>{ts_beirut}</code>"
-                )
-                if send_telegram_message(hb_msg):
+                hb_msg = build_hourly_status_message()
+                ok, _ = send_telegram_message(hb_msg)
+                if ok:
                     last_heartbeat_ts = now_ts
 
         except Exception as exc:
@@ -275,6 +292,7 @@ def home():
         "status": "ok",
         "service": "XAUUSD Radar Backend",
         "time_beirut": now_beirut().strftime("%Y-%m-%d %H:%M:%S"),
+        "telegram_status": last_telegram_status,
     })
 
 
@@ -290,7 +308,18 @@ def api_radar():
             "error": str(exc),
             "signal": "WAIT",
             "updated_at": now_beirut().strftime("%H:%M:%S"),
+            "telegram_status": last_telegram_status,
         }), 500
+
+
+@app.route("/api/test-telegram", methods=["GET"])
+def api_test_telegram():
+    ensure_background_monitor()
+    ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M:%S")
+    ok, detail = send_telegram_message(
+        f"<b>اختبار بوت رادار الذهب XAU/USD</b>\nالوقت (بيروت): <code>{ts_beirut}</code>\nالحالة: الإرسال يعمل."
+    )
+    return jsonify({"ok": ok, "detail": detail, "time_beirut": ts_beirut}), (200 if ok else 500)
 
 
 if __name__ == "__main__":
