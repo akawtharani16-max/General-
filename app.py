@@ -23,6 +23,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 ALLOWED_TIMEFRAMES = ["3m", "5m", "15m", "30m"]
+WATCH_TIMEFRAMES = ["5m", "30m"]  # فريمات المراقبة في الخلفية لتقليل ضغط الطلبات
 INTERVAL_MAP = {
     "3m": "3min",
     "5m": "5min",
@@ -31,14 +32,15 @@ INTERVAL_MAP = {
 }
 
 HEARTBEAT_INTERVAL = 3600  # كل ساعة بالثواني
-CACHE_TTL = 45  # تقليل ضغط الطلبات على Twelve Data
-POLL_INTERVAL = 60  # فحص الفريمات كل 60 ثانية في الخلفية
+CACHE_TTL = 180  # مدة صلاحية الكاش لتجنب Rate Limit
+POLL_INTERVAL = 180  # دورة الفحص في الخلفية بالثواني
 
 radar_cache = {}
 cache_lock = threading.Lock()
 last_signals = {tf: "WAIT" for tf in ALLOWED_TIMEFRAMES}
 last_heartbeat_ts = 0.0
 last_telegram_status = "not_attempted_yet"
+rate_limit_until = 0.0
 monitor_started = False
 monitor_lock = threading.Lock()
 
@@ -115,6 +117,12 @@ def calc_atr(highs: list[float], lows: list[float], closes: list[float], period:
 
 
 def fetch_candles(tf: str, outputsize: int = 80) -> list[dict]:
+    global rate_limit_until
+    now_ts = time.time()
+    if now_ts < rate_limit_until:
+        wait_left = int(rate_limit_until - now_ts)
+        raise RuntimeError(f"Twelve Data rate limit cooldown active ({wait_left}s left)")
+
     interval = INTERVAL_MAP.get(tf, "30min")
     if not TWELVE_DATA_API_KEY:
         raise RuntimeError("TWELVE_DATA_API_KEY is not configured")
@@ -127,11 +135,18 @@ def fetch_candles(tf: str, outputsize: int = 80) -> list[dict]:
         "apikey": TWELVE_DATA_API_KEY,
     }
     resp = requests.get(url, params=params, timeout=15)
+    if resp.status_code == 429:
+        rate_limit_until = time.time() + 120
+        raise RuntimeError("429 Client Error: Too Many Requests from Twelve Data")
+
     resp.raise_for_status()
     data = resp.json()
 
     if data.get("status") == "error" or "values" not in data:
-        raise RuntimeError(f"Twelve Data error: {data.get('message', data)}")
+        msg = str(data.get("message", data))
+        if "429" in msg or "run out of api credits" in msg.lower() or "too many requests" in msg.lower():
+            rate_limit_until = time.time() + 120
+        raise RuntimeError(f"Twelve Data error: {msg}")
 
     candles = list(reversed(data["values"]))
     parsed = []
@@ -210,7 +225,7 @@ def analyze_timeframe(tf: str) -> dict:
     }
 
 
-def get_cached_radar(tf: str) -> dict:
+def get_cached_radar(tf: str, allow_stale_on_error: bool = True) -> dict:
     if tf not in ALLOWED_TIMEFRAMES:
         tf = "30m"
     now_ts = time.time()
@@ -225,18 +240,22 @@ def get_cached_radar(tf: str) -> dict:
             radar_cache[tf] = {"ts": now_ts, "data": fresh}
         return fresh
     except Exception as exc:
-        with cache_lock:
-            fallback = radar_cache.get(tf)
-        if fallback and fallback.get("data"):
-            log_msg(f"Using stale cache for {tf} after error: {exc}")
-            return fallback["data"]
+        if allow_stale_on_error:
+            with cache_lock:
+                fallback = radar_cache.get(tf)
+            if fallback and fallback.get("data"):
+                stale_copy = dict(fallback["data"])
+                stale_copy["telegram_status"] = last_telegram_status
+                stale_copy["stale"] = True
+                log_msg(f"Using cached data for {tf} due to error: {exc}")
+                return stale_copy
         raise
 
 
 def build_hourly_status_message() -> str:
     ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M")
     try:
-        sample = get_cached_radar("30m")
+        sample = get_cached_radar("30m", allow_stale_on_error=True)
         price_str = str(sample.get("price"))
     except Exception:
         price_str = "غير متاح مؤقتاً"
@@ -252,14 +271,14 @@ def build_hourly_status_message() -> str:
 def background_monitor():
     global last_heartbeat_ts
     log_msg("Background monitor thread started.")
-    time.sleep(5)
+    time.sleep(8)
 
     while True:
         loop_start = time.monotonic()
         try:
-            for tf in ALLOWED_TIMEFRAMES:
+            for tf in WATCH_TIMEFRAMES:
                 try:
-                    data = get_cached_radar(tf)
+                    data = get_cached_radar(tf, allow_stale_on_error=True)
                     sig = data.get("signal", "WAIT")
                     prev_sig = last_signals.get(tf, "WAIT")
                     log_msg(f"TF={tf} signal={sig} prev={prev_sig} price={data.get('price')}")
@@ -272,83 +291,4 @@ def background_monitor():
                             f"السعر الحالي: <code>{data.get('price')}</code>\n"
                             f"الدخول (Entry): <code>{data.get('entry')}</code>\n"
                             f"وقف الخسارة (SL): <code>{data.get('sl')}</code>\n"
-                            f"TP1: <code>{data.get('tp1')}</code> | TP2: <code>{data.get('tp2')}</code> | TP3: <code>{data.get('tp3')}</code>\n"
-                            f"الوقت (بيروت): <code>{ts_beirut}</code>"
-                        )
-                        ok, detail = send_telegram_message(msg)
-                        log_msg(f"Trade alert sent ({tf} {sig}): ok={ok} detail={detail}")
-
-                    last_signals[tf] = sig
-                except Exception as tf_exc:
-                    log_msg(f"TF {tf} check error: {tf_exc}")
-
-                time.sleep(10)  # فاصل بين الفريمات لتجنب Rate Limit
-
-            now_ts = time.time()
-            if (now_ts - last_heartbeat_ts) >= HEARTBEAT_INTERVAL:
-                hb_msg = build_hourly_status_message()
-                ok, detail = send_telegram_message(hb_msg)
-                log_msg(f"Hourly report sent: ok={ok} detail={detail}")
-                if ok:
-                    last_heartbeat_ts = now_ts
-
-        except Exception as exc:
-            log_msg(f"Background monitor error: {exc}")
-
-        elapsed = time.monotonic() - loop_start
-        sleep_time = max(15.0, POLL_INTERVAL - elapsed)
-        time.sleep(sleep_time)
-
-
-def ensure_background_monitor():
-    global monitor_started
-    with monitor_lock:
-        if not monitor_started:
-            t = threading.Thread(target=background_monitor, name="xau-radar-monitor", daemon=True)
-            t.start()
-            monitor_started = True
-
-
-ensure_background_monitor()
-
-
-@app.route("/", methods=["GET"])
-def home():
-    ensure_background_monitor()
-    return jsonify({
-        "status": "ok",
-        "service": "XAUUSD Radar Backend",
-        "time_beirut": now_beirut().strftime("%Y-%m-%d %H:%M:%S"),
-        "telegram_status": last_telegram_status,
-    })
-
-
-@app.route("/api/radar", methods=["GET"])
-def api_radar():
-    ensure_background_monitor()
-    tf = request.args.get("tf", "30m").strip()
-    try:
-        payload = get_cached_radar(tf)
-        return jsonify(payload), 200
-    except Exception as exc:
-        return jsonify({
-            "error": str(exc),
-            "signal": "WAIT",
-            "updated_at": now_beirut().strftime("%H:%M:%S"),
-            "telegram_status": last_telegram_status,
-        }), 500
-
-
-@app.route("/api/test-telegram", methods=["GET"])
-def api_test_telegram():
-    ensure_background_monitor()
-    ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M:%S")
-    ok, detail = send_telegram_message(
-        f"<b>اختبار بوت رادار الذهب XAU/USD</b>\nالوقت (بيروت): <code>{ts_beirut}</code>\nالحالة: الإرسال يعمل."
-    )
-    return jsonify({"ok": ok, "detail": detail, "time_beirut": ts_beirut}), (200 if ok else 500)
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+                            f"TP1: <code>{data.get('tp1')}</code> | TP2: <code>{data.get('tp2')}
