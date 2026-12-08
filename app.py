@@ -1,14 +1,22 @@
 import os
 import threading
 import time
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-BEIRUT_TZ = ZoneInfo("Asia/Beirut")
+
+def get_beirut_tz():
+    try:
+        return ZoneInfo("Asia/Beirut")
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=2))
+
+
+BEIRUT_TZ = get_beirut_tz()
 
 
 def now_beirut() -> datetime:
@@ -23,7 +31,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 ALLOWED_TIMEFRAMES = ["3m", "5m", "15m", "30m"]
-WATCH_TIMEFRAMES = ["5m", "30m"]  # فريمات المراقبة في الخلفية لتقليل ضغط الطلبات
+WATCH_TIMEFRAMES = ["5m", "30m"]
 INTERVAL_MAP = {
     "3m": "3min",
     "5m": "5min",
@@ -31,9 +39,9 @@ INTERVAL_MAP = {
     "30m": "30min",
 }
 
-HEARTBEAT_INTERVAL = 3600  # كل ساعة بالثواني
-CACHE_TTL = 180  # مدة صلاحية الكاش لتجنب Rate Limit
-POLL_INTERVAL = 180  # دورة الفحص في الخلفية بالثواني
+HEARTBEAT_INTERVAL = 3600
+CACHE_TTL = 180
+POLL_INTERVAL = 180
 
 radar_cache = {}
 cache_lock = threading.Lock()
@@ -291,4 +299,83 @@ def background_monitor():
                             f"السعر الحالي: <code>{data.get('price')}</code>\n"
                             f"الدخول (Entry): <code>{data.get('entry')}</code>\n"
                             f"وقف الخسارة (SL): <code>{data.get('sl')}</code>\n"
-                            f"TP1: <code>{data.get('tp1')}</code> | TP2: <code>{data.get('tp2')}
+                            f"TP1: <code>{data.get('tp1')}</code> | TP2: <code>{data.get('tp2')}</code> | TP3: <code>{data.get('tp3')}</code>\n"
+                            f"الوقت (بيروت): <code>{ts_beirut}</code>"
+                        )
+                        ok, detail = send_telegram_message(msg)
+                        log_msg(f"Trade alert sent ({tf} {sig}): ok={ok} detail={detail}")
+
+                    last_signals[tf] = sig
+                except Exception as tf_exc:
+                    log_msg(f"TF {tf} check error: {tf_exc}")
+
+                time.sleep(20)
+
+            now_ts = time.time()
+            if (now_ts - last_heartbeat_ts) >= HEARTBEAT_INTERVAL:
+                hb_msg = build_hourly_status_message()
+                ok, detail = send_telegram_message(hb_msg)
+                log_msg(f"Hourly report sent: ok={ok} detail={detail}")
+                if ok:
+                    last_heartbeat_ts = now_ts
+
+        except Exception as exc:
+            log_msg(f"Background monitor error: {exc}")
+
+        elapsed = time.monotonic() - loop_start
+        sleep_time = max(30.0, POLL_INTERVAL - elapsed)
+        time.sleep(sleep_time)
+
+
+def ensure_background_monitor():
+    global monitor_started
+    with monitor_lock:
+        if not monitor_started:
+            t = threading.Thread(target=background_monitor, name="xau-radar-monitor", daemon=True)
+            t.start()
+            monitor_started = True
+
+
+ensure_background_monitor()
+
+
+@app.route("/", methods=["GET"])
+def home():
+    ensure_background_monitor()
+    return jsonify({
+        "status": "ok",
+        "service": "XAUUSD Radar Backend",
+        "time_beirut": now_beirut().strftime("%Y-%m-%d %H:%M:%S"),
+        "telegram_status": last_telegram_status,
+    })
+
+
+@app.route("/api/radar", methods=["GET"])
+def api_radar():
+    ensure_background_monitor()
+    tf = request.args.get("tf", "30m").strip()
+    try:
+        payload = get_cached_radar(tf, allow_stale_on_error=True)
+        return jsonify(payload), 200
+    except Exception as exc:
+        return jsonify({
+            "error": str(exc),
+            "signal": "WAIT",
+            "updated_at": now_beirut().strftime("%H:%M:%S"),
+            "telegram_status": last_telegram_status,
+        }), 500
+
+
+@app.route("/api/test-telegram", methods=["GET"])
+def api_test_telegram():
+    ensure_background_monitor()
+    ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M:%S")
+    ok, detail = send_telegram_message(
+        f"<b>اختبار بوت رادار الذهب XAU/USD</b>\nالوقت (بيروت): <code>{ts_beirut}</code>\nالحالة: الإرسال يعمل."
+    )
+    return jsonify({"ok": ok, "detail": detail, "time_beirut": ts_beirut}), (200 if ok else 500)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
