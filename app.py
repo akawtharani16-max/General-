@@ -1,45 +1,84 @@
 import os
-import time
 import threading
-import requests
+import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import requests
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+
+BEIRUT_TZ = ZoneInfo("Asia/Beirut")
+
+def now_beirut() -> datetime:
+    return datetime.now(BEIRUT_TZ)
 
 app = Flask(__name__)
 CORS(app)
 
-TWELVE_DATA_API_KEY = os.environ.get("TWELVE_DATA_API_KEY", "").strip()
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-SYMBOL = "XAU/USD"
-TIMEFRAMES = {
+ALLOWED_TIMEFRAMES = ["3m", "5m", "15m", "30m"]
+INTERVAL_MAP = {
     "3m": "3min",
     "5m": "5min",
     "15m": "15min",
     "30m": "30min",
 }
 
-HEARTBEAT_INTERVAL = 3600  # كل ساعة (بالثواني)
-last_heartbeat_time = 0.0
+HEARTBEAT_INTERVAL = 3600  # كل ساعة بالثواني
+CACHE_TTL = 12  # ثواني الكاش للواجهة
 
-last_sent_signal = {tf: None for tf in TIMEFRAMES}
 radar_cache = {}
 cache_lock = threading.Lock()
+last_signals = {tf: "WAIT" for tf in ALLOWED_TIMEFRAMES}
+last_heartbeat_ts = 0.0
+monitor_started = False
+monitor_lock = threading.Lock()
 
 
-def calc_ema(values, period):
-    if len(values) < period:
+def send_telegram_message(text: str) -> bool:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Telegram credentials missing.")
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text,
+                "parse_mode": "HTML",
+            },
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            print(f"Telegram send error: {resp.status_code} - {resp.text}")
+            return False
+        return True
+    except Exception as exc:
+        print(f"Telegram exception: {exc}")
+        return False
+
+
+def calc_ema(values: list[float], period: int) -> list[float]:
+    if not values or len(values) < period:
         return []
-    k = 2 / (period + 1)
-    ema_vals = [sum(values[:period]) / period]
+    k = 2.0 / (period + 1.0)
+    ema_vals = []
+    sma = sum(values[:period]) / period
+    ema_vals.append(sma)
+    prev = sma
     for price in values[period:]:
-        ema_vals.append((price - ema_vals[-1]) * k + ema_vals[-1])
+        curr = (price - prev) * k + prev
+        ema_vals.append(curr)
+        prev = curr
     return ema_vals
 
 
-def calc_atr(highs, lows, closes, period=14):
+def calc_atr(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float | None:
     if len(closes) < period + 1:
         return None
     trs = []
@@ -52,100 +91,208 @@ def calc_atr(highs, lows, closes, period=14):
         trs.append(tr)
     if len(trs) < period:
         return None
-    return sum(trs[-period:]) / period
+    atr = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        atr = ((atr * (period - 1)) + tr) / period
+    return atr
 
 
-def fetch_series(interval_str, outputsize=60):
+def fetch_candles(tf: str, outputsize: int = 80) -> list[dict]:
+    interval = INTERVAL_MAP.get(tf, "30min")
     if not TWELVE_DATA_API_KEY:
-        return None
+        raise RuntimeError("TWELVE_DATA_API_KEY is not configured")
+
     url = "https://api.twelvedata.com/time_series"
     params = {
-        "symbol": SYMBOL,
-        "interval": interval_str,
+        "symbol": "XAU/USD",
+        "interval": interval,
         "outputsize": outputsize,
         "apikey": TWELVE_DATA_API_KEY,
     }
     resp = requests.get(url, params=params, timeout=15)
     resp.raise_for_status()
     data = resp.json()
-    if "values" not in data or not data["values"]:
-        return None
-    return list(reversed(data["values"]))
+
+    if data.get("status") == "error" or "values" not in data:
+        raise RuntimeError(f"Twelve Data error: {data.get('message', data)}")
+
+    candles = list(reversed(data["values"]))
+    parsed = []
+    for item in candles:
+        parsed.append({
+            "open": float(item["open"]),
+            "high": float(item["high"]),
+            "low": float(item["low"]),
+            "close": float(item["close"]),
+            "datetime": item.get("datetime", ""),
+        })
+    return parsed
 
 
-def send_telegram_message(text):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": text,
-        "parse_mode": "Markdown",
-    }
-    try:
-        requests.post(url, json=payload, timeout=10)
-    except Exception as e:
-        print("Telegram send error:", e)
+def analyze_timeframe(tf: str) -> dict:
+    if tf not in ALLOWED_TIMEFRAMES:
+        tf = "30m"
 
+    now_str = now_beirut().strftime("%H:%M:%S")
+    candles = fetch_candles(tf, outputsize=80)
+    closes = [c["close"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
 
-def send_telegram_alert(tf_label, signal, entry, sl, tp1, tp2, tp3):
-    arrow = "🟢 شراء BUY" if signal == "BUY" else "🔴 بيع SELL"
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    text = (
-        f"⚡ *صفقة جاهزة على الذهب (XAU/USD)*\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"📌 *النوع:* {arrow}\n"
-        f"⏱️ *الفريم الزمني:* `{tf_label}`\n"
-        f"🎯 *سعر الدخول (Entry):* `{entry:.2f}`\n"
-        f"🛑 *وقف الخسارة (SL):* `{sl:.2f}`\n"
-        f"✅ *الهدف 1 (TP1):* `{tp1:.2f}`\n"
-        f"✅ *الهدف 2 (TP2):* `{tp2:.2f}`\n"
-        f"✅ *الهدف 3 (TP3):* `{tp3:.2f}`\n"
-        f"🕒 *الوقت:* `{now_str}`"
-    )
-    send_telegram_message(text)
-
-
-def send_heartbeat_alert(summary_line=""):
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    text = (
-        f"✅ *تأكيد تشغيل رادار الذهب (XAUUSD)*\n"
-        f"البوت شغال بالخلفية ويراقب الفريمات: `3m, 5m, 15m, 30m`\n"
-        f"{summary_line}\n"
-        f"🕒 *الوقت:* `{now_str}`"
-    ).strip()
-    send_telegram_message(text)
-
-
-def analyze_timeframe(tf_label):
-    td_interval = TIMEFRAMES.get(tf_label, "30min")
-    candles = fetch_series(td_interval, outputsize=60)
-    if not candles or len(candles) < 25:
-        return {
-            "symbol": "XAUUSD",
-            "timeframe": tf_label,
-            "price": None,
-            "signal": "WAIT",
-            "ema9": None,
-            "ema21": None,
-            "atr": None,
-            "entry": None,
-            "sl": None,
-            "tp1": None,
-            "tp2": None,
-            "tp3": None,
-            "updated_at": datetime.now().strftime("%H:%M:%S"),
-        }
-
-    highs = [float(c["high"]) for c in candles]
-    lows = [float(c["low"]) for c in candles]
-    closes = [float(c["close"]) for c in candles]
-
-    current_price = closes[-1]
+    current_price = closes[-1] if closes else None
     ema9_list = calc_ema(closes, 9)
     ema21_list = calc_ema(closes, 21)
     atr_val = calc_atr(highs, lows, closes, 14)
 
     ema9_curr = ema9_list[-1] if ema9_list else None
-    ema9_prev = ema9_list[-2] if len(ema9_list) >= 2 else None
-    ema
+    ema21_curr = ema21_list[-1] if ema21_list else None
+
+    signal = "WAIT"
+    if len(ema9_list) >= 2 and len(ema21_list) >= 2:
+        prev_9, curr_9 = ema9_list[-2], ema9_list[-1]
+        prev_21, curr_21 = ema21_list[-2], ema21_list[-1]
+        if prev_9 <= prev_21 and curr_9 > curr_21:
+            signal = "BUY"
+        elif prev_9 >= prev_21 and curr_9 < curr_21:
+            signal = "SELL"
+
+    entry = None
+    sl = None
+    tp1 = None
+    tp2 = None
+    tp3 = None
+
+    if current_price is not None and atr_val is not None and atr_val > 0:
+        risk = atr_val * 1.5
+        entry = round(current_price, 2)
+        if signal == "BUY":
+            sl = round(current_price - risk, 2)
+            tp1 = round(current_price + risk * 1.0, 2)
+            tp2 = round(current_price + risk * 2.0, 2)
+            tp3 = round(current_price + risk * 3.0, 2)
+        elif signal == "SELL":
+            sl = round(current_price + risk, 2)
+            tp1 = round(current_price - risk * 1.0, 2)
+            tp2 = round(current_price - risk * 2.0, 2)
+            tp3 = round(current_price - risk * 3.0, 2)
+        else:
+            # عرض مستويات استرشادية مبنية على ATR حتى يبقوا واضحين في الواجهة
+            sl = round(current_price - risk, 2)
+            tp1 = round(current_price + risk * 1.0, 2)
+            tp2 = round(current_price + risk * 2.0, 2)
+            tp3 = round(current_price + risk * 3.0, 2)
+
+    return {
+        "tf": tf,
+        "price": round(current_price, 2) if current_price is not None else None,
+        "ema9": round(ema9_curr, 2) if ema9_curr is not None else None,
+        "ema21": round(ema21_curr, 2) if ema21_curr is not None else None,
+        "atr": round(atr_val, 2) if atr_val is not None else None,
+        "signal": signal,
+        "entry": entry,
+        "sl": sl,
+        "tp1": tp1,
+        "tp2": tp2,
+        "tp3": tp3,
+        "updated_at": now_str,
+    }
+
+
+def get_cached_radar(tf: str) -> dict:
+    if tf not in ALLOWED_TIMEFRAMES:
+        tf = "30m"
+    now_ts = time.time()
+    with cache_lock:
+        entry = radar_cache.get(tf)
+        if entry and (now_ts - entry["ts"]) < CACHE_TTL:
+            return entry["data"]
+
+    fresh = analyze_timeframe(tf)
+    with cache_lock:
+        radar_cache[tf] = {"ts": now_ts, "data": fresh}
+    return fresh
+
+
+def background_monitor():
+    global last_heartbeat_ts
+    time.sleep(5)
+    while True:
+        try:
+            for tf in ALLOWED_TIMEFRAMES:
+                data = get_cached_radar(tf)
+                sig = data.get("signal", "WAIT")
+                prev_sig = last_signals.get(tf, "WAIT")
+                if sig in ("BUY", "SELL") and sig != prev_sig:
+                    ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M")
+                    msg = (
+                        f"<b>رادار الذهب XAU/USD — إشارة {sig}</b>\n"
+                        f"الفريم: <code>{tf}</code>\n"
+                        f"السعر الحالي: <code>{data.get('price')}</code>\n"
+                        f"الدخول (Entry): <code>{data.get('entry')}</code>\n"
+                        f"وقف الخسارة (SL): <code>{data.get('sl')}</code>\n"
+                        f"TP1: <code>{data.get('tp1')}</code> | TP2: <code>{data.get('tp2')}</code> | TP3: <code>{data.get('tp3')}</code>\n"
+                        f"الوقت (بيروت): <code>{ts_beirut}</code>"
+                    )
+                    send_telegram_message(msg)
+                last_signals[tf] = sig
+                time.sleep(2)
+
+            now_ts = time.time()
+            if (now_ts - last_heartbeat_ts) >= HEARTBEAT_INTERVAL:
+                ts_beirut = now_beirut().strftime("%Y-%m-%d %H:%M")
+                sample = get_cached_radar("30m")
+                hb_msg = (
+                    f"<b>رادار الذهب XAU/USD — تأكيد التشغيل</b>\n"
+                    f"الحالة: النظام يعمل بنجاح\n"
+                    f"السعر المرجعي (30m): <code>{sample.get('price')}</code>\n"
+                    f"الوقت (بيروت): <code>{ts_beirut}</code>"
+                )
+                if send_telegram_message(hb_msg):
+                    last_heartbeat_ts = now_ts
+
+        except Exception as exc:
+            print(f"Background monitor error: {exc}")
+
+        time.sleep(25)
+
+
+def ensure_background_monitor():
+    global monitor_started
+    with monitor_lock:
+        if not monitor_started:
+            t = threading.Thread(target=background_monitor, daemon=True)
+            t.start()
+            monitor_started = True
+
+
+ensure_background_monitor()
+
+
+@app.route("/", methods=["GET"])
+def home():
+    ensure_background_monitor()
+    return jsonify({
+        "status": "ok",
+        "service": "XAUUSD Radar Backend",
+        "time_beirut": now_beirut().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+
+
+@app.route("/api/radar", methods=["GET"])
+def api_radar():
+    ensure_background_monitor()
+    tf = request.args.get("tf", "30m").strip()
+    try:
+        payload = get_cached_radar(tf)
+        return jsonify(payload), 200
+    except Exception as exc:
+        return jsonify({
+            "error": str(exc),
+            "signal": "WAIT",
+            "updated_at": now_beirut().strftime("%H:%M:%S"),
+        }), 500
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
